@@ -1,0 +1,56 @@
+name: Restack
+description: Rebase stacked pull requests after a squash merge and renumber colliding Django migrations
+inputs:
+  token:
+    description: Token that pushes the rebased branches and comments on pull requests
+    required: true
+  collisions:
+    description: When to run the migration collision sweep (auto, always, or never)
+    required: false
+    default: auto
+  python-version:
+    description: Python version restack runs on
+    required: false
+    default: "3.13"
+
+runs:
+  using: composite
+  steps:
+    - name: Setup uv
+      uses: astral-sh/setup-uv@v10.4.2
+    - name: Configure git credentials
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.token }}
+      run: gh auth setup-git --hostname github.com
+    - name: Restack
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.token }}
+        EVENT_NAME: ${{ github.event_name }}
+        BEFORE_SHA: ${{ github.event.before }}
+        MANUAL_PR: ${{ github.event.inputs.pr }}
+        HEAD_BRANCH: ${{ github.event.pull_request.head.ref }}
+        COLLISIONS: ${{ inputs.collisions }}
+        PYTHON_VERSION: ${{ inputs.python-version }}
+        RESTACK_SOURCE: ${{ github.action_path }}
+      run: |
+        restack() { uvx --python "$PYTHON_VERSION" --from "$RESTACK_SOURCE" restack "$@"; }
+        case "$EVENT_NAME" in
+          pull_request)
+            restack dequeued "$HEAD_BRANCH"
+            ;;
+          workflow_dispatch)
+            status=0
+            if [ -n "$MANUAL_PR" ]; then
+              restack merged "$MANUAL_PR" || status=1
+            fi
+            if [ "$COLLISIONS" != "never" ]; then
+              restack collisions || status=1
+            fi
+            exit $status
+            ;;
+          *)
+            restack pushed "$BEFORE_SHA" "$GITHUB_SHA" --collisions "$COLLISIONS"
+            ;;
+        esac
