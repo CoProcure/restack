@@ -1,0 +1,239 @@
+from __future__ import annotations
+
+import re
+import subprocess
+from dataclasses import dataclass
+from functools import cached_property
+from pathlib import Path
+
+from restack.config import RestackConfig
+from restack.git import REMOTE, Git
+from restack.github import PullRequest
+
+
+@dataclass
+class MigrationRenumber:
+    worktree: Path
+    base: str
+    git: Git
+    config: RestackConfig
+
+    @cached_property
+    def dependency_pattern(self) -> re.Pattern[str]:
+        return re.compile(
+            rf"\(\s*[\"']{re.escape(self.config.app_label)}[\"']\s*,\s*[\"'](\d+_[^\"']+)[\"']\s*,?\s*\)"
+        )
+
+    @cached_property
+    def base_names(self) -> list[str]:
+        listing = self.git.run(
+            "ls-tree",
+            "--name-only",
+            self.base,
+            f"{self.config.migrations_dir}/",
+            cwd=self.worktree,
+        )
+        return [
+            Path(line).stem for line in listing.splitlines() if self.is_migration(line)
+        ]
+
+    @cached_property
+    def base_leaf(self) -> str:
+        return max(self.base_names, key=self.number)
+
+    @cached_property
+    def added_names(self) -> list[str]:
+        listing = self.git.run(
+            "diff",
+            "--name-only",
+            "--diff-filter=A",
+            self.base,
+            "HEAD",
+            "--",
+            self.config.migrations_dir,
+            cwd=self.worktree,
+        )
+        return [
+            Path(line).stem for line in listing.splitlines() if self.is_migration(line)
+        ]
+
+    @cached_property
+    def dependencies_by_name(self) -> dict[str, list[str]]:
+        return {name: self._app_dependencies(name) for name in self.added_names}
+
+    @cached_property
+    def ordered_names(self) -> list[str]:
+        ordered: list[str] = []
+        remaining = set(self.added_names)
+        while remaining:
+            ready = sorted(
+                name
+                for name in remaining
+                if not set(self.dependencies_by_name[name]) & remaining
+            )
+            if not ready:
+                raise RuntimeError(
+                    f"Migration dependency cycle among {sorted(remaining)}"
+                )
+            ordered.append(ready[0])
+            remaining.discard(ready[0])
+        return ordered
+
+    @cached_property
+    def needs_renumbering(self) -> bool:
+        return bool(self.added_names) and min(
+            self.number(name) for name in self.added_names
+        ) <= self.number(self.base_leaf)
+
+    @cached_property
+    def new_names(self) -> dict[str, str]:
+        first_number = self.number(self.base_leaf) + 1
+        return {
+            name: f"{first_number + offset:04d}_{name.partition('_')[2]}"
+            for offset, name in enumerate(self.ordered_names)
+        }
+
+    def apply(self, committer_env: dict[str, str]) -> bool:
+        if not self.needs_renumbering:
+            return False
+
+        self._rewrite_dependencies()
+        self._rename_files()
+        touched = self._replace_names_elsewhere()
+        touched += [
+            f"{self.config.migrations_dir}/{new}.py" for new in self.new_names.values()
+        ]
+        self._format(touched)
+        self.git.run("add", "--all", cwd=self.worktree)
+        self.git.run(
+            "commit",
+            "--no-verify",
+            "-m",
+            self.config.renumber_commit_message,
+            cwd=self.worktree,
+            env=committer_env,
+        )
+        return True
+
+    def is_migration(self, path: str) -> bool:
+        return path.endswith(".py") and Path(path).stem.partition("_")[0].isdigit()
+
+    def number(self, name: str) -> int:
+        return int(name.partition("_")[0])
+
+    def _path(self, name: str) -> Path:
+        return self.worktree / self.config.migrations_dir / f"{name}.py"
+
+    def _app_dependencies(self, name: str) -> list[str]:
+        return self.dependency_pattern.findall(self._path(name).read_text())
+
+    def _rewrite_dependencies(self) -> None:
+        first = self.ordered_names[0]
+        replacements = dict(self.new_names)
+        for dependency in self.dependencies_by_name[first]:
+            if dependency not in replacements:
+                replacements[dependency] = self.base_leaf
+        for name in self.ordered_names:
+            path = self._path(name)
+
+            def replace(match: re.Match[str], name: str = name) -> str:
+                dependency = match.group(1)
+                if name != first and dependency not in self.new_names:
+                    return match.group(0)
+                return match.group(0).replace(dependency, replacements[dependency])
+
+            path.write_text(self.dependency_pattern.sub(replace, path.read_text()))
+
+    def _rename_files(self) -> None:
+        for old in self.new_names:
+            self.git.run(
+                "mv",
+                f"{self.config.migrations_dir}/{old}.py",
+                f"{self.config.migrations_dir}/{old}.py.renaming",
+                cwd=self.worktree,
+            )
+        for old, new in self.new_names.items():
+            self.git.run(
+                "mv",
+                f"{self.config.migrations_dir}/{old}.py.renaming",
+                f"{self.config.migrations_dir}/{new}.py",
+                cwd=self.worktree,
+            )
+
+    def _replace_names_elsewhere(self) -> list[str]:
+        pattern = re.compile(
+            rf"(?<!\w)(?:{'|'.join(re.escape(old) for old in self.new_names)})(?!\w)"
+        )
+        touched = []
+        for old in self.new_names:
+            matches = self.git.run(
+                "grep", "-l", "-I", "-F", old, cwd=self.worktree, check=False
+            ).splitlines()
+            for relative in matches:
+                if relative in touched or relative.startswith(
+                    f"{self.config.migrations_dir}/"
+                ):
+                    continue
+                path = self.worktree / relative
+                path.write_text(
+                    pattern.sub(lambda m: self.new_names[m.group(0)], path.read_text())
+                )
+                touched.append(relative)
+        return touched
+
+    def _format(self, relative_paths: list[str]) -> None:
+        if not self.config.format_command:
+            return
+        python_files = [
+            str(self.worktree / path) for path in relative_paths if path.endswith(".py")
+        ]
+        subprocess.run(
+            [*self.config.format_command, *python_files],
+            cwd=self.config.repo_root,
+            check=True,
+            capture_output=True,
+        )
+
+
+@dataclass(frozen=True)
+class CollidingPullRequests:
+    git: Git
+    config: RestackConfig
+    pull_requests: list[PullRequest]
+
+    @cached_property
+    def main_migrations(self) -> MigrationRenumber:
+        return MigrationRenumber(
+            worktree=self.git.repo,
+            base=f"{REMOTE}/{self.config.main_branch}",
+            git=self.git,
+            config=self.config,
+        )
+
+    @cached_property
+    def pull_requests_with_collisions(self) -> list[PullRequest]:
+        return [
+            pr
+            for pr in self.pull_requests
+            if pr.base_branch == self.config.main_branch and self._collides(pr)
+        ]
+
+    def _collides(self, pull_request: PullRequest) -> bool:
+        head = f"{REMOTE}/{pull_request.branch}"
+        if not self.git.succeeds("rev-parse", "--verify", head):
+            return False
+        added = self.git.run(
+            "diff",
+            "--name-only",
+            "--diff-filter=A",
+            self.git.run("merge-base", self.main_migrations.base, head),
+            head,
+            "--",
+            self.config.migrations_dir,
+        ).splitlines()
+        base_number = self.main_migrations.number(self.main_migrations.base_leaf)
+        return any(
+            self.main_migrations.is_migration(path)
+            and self.main_migrations.number(Path(path).stem) <= base_number
+            for path in added
+        )
