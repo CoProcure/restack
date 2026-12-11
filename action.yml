@@ -5,10 +5,7 @@ inputs:
     description: Token that pushes the rebased branches and comments on pull requests
     required: true
   collisions:
-    description: >-
-      Whether to restack open pull requests whose migrations collide with the
-      main branch: "auto" when the push changed a migrations folder, "always",
-      or "never".
+    description: When to run the migration collision sweep (auto, always, or never)
     required: false
     default: auto
   python-version:

@@ -83,10 +83,11 @@ App instead:
 
 The action installs `uv`, runs `gh auth setup-git`, and runs `restack pushed` or
 `restack dequeued` for the triggering event. It does not check out the repository
-or create a token, so you can use any checkout action. `gh auth setup-git` is
-needed because checkout actions typically store the token in a git config entry
-that only applies to the main worktree's git directory, and restack pushes from
-linked worktrees.
+or create a token. Any checkout action works, such as `actions/checkout` or
+`useblacksmith/checkout`, as long as it fetches the full history and leaves a token
+that git can push with. The action runs `gh auth setup-git` because checkout
+actions usually store the token in git config that only the main worktree reads,
+and restack pushes from linked worktrees.
 
 Example caller workflow:
 
@@ -138,7 +139,7 @@ Inputs:
 | Input | Default | Meaning |
 | --- | --- | --- |
 | `token` | required | Token the rebased branches are pushed with. |
-| `collisions` | `auto` | `auto` runs the collision sweep when the push changed a `migrations` folder. `always` runs it on every push. `never` skips it. Manual runs sweep unless this is `never`. |
+| `collisions` | `auto` | `auto` runs the collision sweep when the push changed the migrations folder of the configured app. `always` runs it on every push. `never` skips it. Manual runs sweep unless this is `never`. |
 | `python-version` | `3.13` | Python version restack runs on. |
 
 If your `format_command` needs project dependencies (such as `uv run ruff format`),

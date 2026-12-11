@@ -1,10 +1,11 @@
 from __future__ import annotations
 
-import subprocess
 import tomllib
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from functools import cached_property
 from pathlib import Path
+
+from restack.git import Git
 
 
 class ConfigError(Exception):
@@ -28,29 +29,19 @@ class RestackConfig:
 
     @classmethod
     def load(cls, start: Path) -> RestackConfig:
-        top = subprocess.run(
-            ["git", "rev-parse", "--show-toplevel"],
-            cwd=start,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        if top.returncode != 0:
-            raise ConfigError(f"{start} is not inside a git repository")
-        repo_root = Path(top.stdout.strip())
+        try:
+            repo_root = Path(Git(start).run("rev-parse", "--show-toplevel"))
+        except RuntimeError as error:
+            raise ConfigError(f"{start} is not inside a git repository") from error
         pyproject = repo_root / "pyproject.toml"
-        self_keys = {
-            "main_branch",
-            "migration_apps",
-            "format_command",
-            "requeue_merge_queue",
-        }
         table = {}
         if pyproject.exists():
             table = (
                 tomllib.loads(pyproject.read_text()).get("tool", {}).get("restack", {})
             )
-        unknown = sorted(set(table) - self_keys)
+        unknown = sorted(
+            set(table) - {field.name for field in fields(cls)} - {"repo_root"}
+        )
         if unknown:
             raise ConfigError(f"Unknown [tool.restack] keys: {', '.join(unknown)}")
         return cls(

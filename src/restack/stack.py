@@ -290,14 +290,13 @@ class StackRestacker:
 
     def restack_pushed(self, before: str, after: str, collisions: str = "auto") -> None:
         for sha in self.git.run("rev-list", "--reverse", f"{before}..{after}").split():
-            number = self.github.merged_pull_request_number(sha)
-            if number is None:
-                continue
             try:
-                self.restack_merged(number)
+                number = self.github.merged_pull_request_number(sha)
+                if number is not None:
+                    self.restack_merged(number)
             except Exception:
-                logger.exception(f"#{number}: restack failed")
-                self.failed_branches.append(f"#{number}")
+                logger.exception(f"{sha[:10]}: restack failed")
+                self.failed_branches.append(sha)
         if collisions == "always" or (
             collisions == "auto" and self._migrations_changed(before, after)
         ):
@@ -305,7 +304,7 @@ class StackRestacker:
 
     def _migrations_changed(self, before: str, after: str) -> bool:
         return not self.git.succeeds(
-            "diff", "--quiet", before, after, "--", ":(glob)**/migrations/**"
+            "diff", "--quiet", before, after, "--", self.config.migrations_dir
         )
 
     def restack_collisions(self) -> None:
