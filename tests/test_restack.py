@@ -12,6 +12,16 @@ import restack.cli
 AUTHOR_LOGIN = "octocat"
 AUTHOR_ID = 4242
 NOREPLY_EMAIL = f"{AUTHOR_ID}+{AUTHOR_LOGIN}@users.noreply.github.com"
+BILLING_MIGRATION_TEMPLATE = """from django.db import migrations
+
+
+class Migration(migrations.Migration):
+    dependencies = [
+        ("billing", "{billing_dependency}"),
+        ("shop", "{shop_dependency}"),
+    ]
+    operations = []
+"""
 MIGRATION_TEMPLATE = """from django.db import migrations
 
 
@@ -102,7 +112,7 @@ class StackRepo:
 
     @property
     def config(self):
-        return restack.RestackConfig(repo_root=self.clone, migration_apps=("shop",))
+        return restack.RestackConfig(repo_root=self.clone, migration_apps=())
 
     def git(self, *args, cwd=None):
         result = subprocess.run(
@@ -330,12 +340,18 @@ def add_migrations_pr(stack_repo, branch):
 
 @pytest.fixture
 def migration_repo(stack_repo):
-    stack_repo.commit("shop/migrations/__init__.py", "", "migrations package")
-    stack_repo.commit(
-        "shop/migrations/0002_base.py",
-        MIGRATION_TEMPLATE.format(dependency="0001_initial"),
-        "base migration",
-    )
+    for app in ("shop", "billing"):
+        stack_repo.commit(f"{app}/migrations/__init__.py", "", "migrations package")
+        stack_repo.commit(
+            f"{app}/migrations/0001_initial.py",
+            MIGRATION_TEMPLATE.format(dependency="0000_none"),
+            "initial migration",
+        )
+        stack_repo.commit(
+            f"{app}/migrations/0002_base.py",
+            MIGRATION_TEMPLATE.format(dependency="0001_initial"),
+            "base migration",
+        )
     stack_repo.push("main")
     return stack_repo
 
@@ -355,6 +371,7 @@ def test_restack_branch_renumbers_colliding_migrations_and_keeps_internal_depend
     migration_repo.restacker().restack_branch("feature")
 
     assert migration_repo.remote_files("feature", "shop/migrations") == [
+        "0001_initial.py",
         "0002_base.py",
         "0003_landed.py",
         "0004_first.py",
@@ -403,6 +420,7 @@ def test_restack_branch_renumbers_added_migrations_that_share_a_suffix(migration
     migration_repo.restacker().restack_branch("feature")
 
     assert migration_repo.remote_files("feature", "shop/migrations") == [
+        "0001_initial.py",
         "0002_base.py",
         "0003_landed.py",
         "0004_alter_thing.py",
@@ -423,6 +441,7 @@ def test_restack_branch_leaves_non_colliding_migrations_alone(migration_repo):
     migration_repo.restacker().restack_branch("feature")
 
     assert migration_repo.remote_files("feature", "shop/migrations") == [
+        "0001_initial.py",
         "0002_base.py",
         "0003_first.py",
         "0004_second.py",
@@ -439,6 +458,16 @@ def test_restack_collisions_renumbers_only_pull_requests_with_colliding_migratio
 ):
     add_migrations_pr(migration_repo, "colliding")
     migration_repo.git("checkout", "main")
+    migration_repo.open_pr("billing_colliding")
+    migration_repo.commit(
+        "billing/migrations/0003_extra.py",
+        BILLING_MIGRATION_TEMPLATE.format(
+            billing_dependency="0002_base", shop_dependency="0002_base"
+        ),
+        "add billing migration",
+    )
+    migration_repo.push("billing_colliding")
+    migration_repo.git("checkout", "main")
     migration_repo.open_pr("bystander")
     migration_repo.commit("bystander.txt", "bystander", "bystander change")
     migration_repo.push("bystander")
@@ -448,6 +477,13 @@ def test_restack_collisions_renumbers_only_pull_requests_with_colliding_migratio
         MIGRATION_TEMPLATE.format(dependency="0002_base"),
         "landed migration",
     )
+    migration_repo.commit(
+        "billing/migrations/0003_landed.py",
+        BILLING_MIGRATION_TEMPLATE.format(
+            billing_dependency="0002_base", shop_dependency="0002_base"
+        ),
+        "landed billing migration",
+    )
     migration_repo.push("main")
     bystander_head = migration_repo.remote_head("bystander")
 
@@ -456,7 +492,83 @@ def test_restack_collisions_renumbers_only_pull_requests_with_colliding_migratio
     assert "0004_first.py" in migration_repo.remote_files(
         "colliding", "shop/migrations"
     )
+    assert "0004_extra.py" in migration_repo.remote_files(
+        "billing_colliding", "billing/migrations"
+    )
     assert migration_repo.remote_head("bystander") == bystander_head
+
+
+def test_restack_branch_renumbers_every_app_and_points_cross_app_dependency_at_new_name(
+    migration_repo,
+):
+    migration_repo.open_pr("feature")
+    migration_repo.commit(
+        "shop/migrations/0003_shop_change.py",
+        MIGRATION_TEMPLATE.format(dependency="0002_base"),
+        "add shop migration",
+    )
+    migration_repo.commit(
+        "billing/migrations/0003_billing_change.py",
+        BILLING_MIGRATION_TEMPLATE.format(
+            billing_dependency="0002_base", shop_dependency="0003_shop_change"
+        ),
+        "add billing migration",
+    )
+    migration_repo.push("feature")
+    migration_repo.git("checkout", "main")
+    migration_repo.commit(
+        "shop/migrations/0003_landed.py",
+        MIGRATION_TEMPLATE.format(dependency="0002_base"),
+        "landed shop migration",
+    )
+    migration_repo.commit(
+        "billing/migrations/0003_landed.py",
+        BILLING_MIGRATION_TEMPLATE.format(
+            billing_dependency="0002_base", shop_dependency="0002_base"
+        ),
+        "landed billing migration",
+    )
+    migration_repo.push("main")
+
+    migration_repo.restacker().restack_branch("feature")
+
+    assert migration_repo.remote_files("feature", "shop/migrations") == [
+        "0001_initial.py",
+        "0002_base.py",
+        "0003_landed.py",
+        "0004_shop_change.py",
+        "__init__.py",
+    ]
+    assert migration_repo.remote_files("feature", "billing/migrations") == [
+        "0001_initial.py",
+        "0002_base.py",
+        "0003_landed.py",
+        "0004_billing_change.py",
+        "__init__.py",
+    ]
+    billing_change = migration_repo.remote_file(
+        "feature", "billing/migrations/0004_billing_change.py"
+    )
+    assert '("shop", "0004_shop_change")' in billing_change
+    assert '("billing", "0003_landed")' in billing_change
+    assert (
+        migration_repo.remote_subjects("feature").count(
+            migration_repo.config.renumber_commit_message
+        )
+        == 1
+    )
+
+
+def test_discovery_finds_every_app_with_migrations_and_skips_vendored_folders(
+    migration_repo,
+):
+    migration_repo.commit(
+        ".venv/lib/site-packages/thirdparty/migrations/0001_initial.py",
+        "",
+        "vendored migrations",
+    )
+
+    assert [app.label for app in migration_repo.config.apps] == ["billing", "shop"]
 
 
 def test_restack_refuses_push_when_remote_branch_moved_after_start(stack_repo, caplog):

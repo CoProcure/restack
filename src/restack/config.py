@@ -12,20 +12,40 @@ class ConfigError(Exception):
     pass
 
 
+EXCLUDED_DIRECTORIES = {".venv", "node_modules", "site-packages"}
+
+
+@dataclass(frozen=True)
+class MigrationApp:
+    label: str
+    path: str
+
+    @property
+    def migrations_dir(self) -> str:
+        return f"{self.path}/migrations"
+
+    @classmethod
+    def from_setting(cls, setting: str | dict[str, str]) -> MigrationApp:
+        if isinstance(setting, str):
+            return cls(label=Path(setting).name, path=setting)
+        if set(setting) != {"label", "path"}:
+            raise ConfigError(
+                f"[tool.restack] migration_apps tables need exactly label and path, got {setting}"
+            )
+        return cls(label=setting["label"], path=setting["path"])
+
+
 @dataclass(frozen=True)
 class RestackConfig:
     repo_root: Path
     main_branch: str = "main"
-    migration_apps: tuple[str, ...] = ()
+    migration_apps: tuple[str | dict[str, str], ...] = ()
     format_command: tuple[str, ...] = ()
     requeue_merge_queue: bool = True
 
     def __post_init__(self) -> None:
-        if len(self.migration_apps) != 1:
-            raise ConfigError(
-                "[tool.restack] migration_apps must name exactly one app, got"
-                f" {list(self.migration_apps)} (in {self.repo_root / 'pyproject.toml'})"
-            )
+        for setting in self.migration_apps:
+            MigrationApp.from_setting(setting)
 
     @classmethod
     def load(cls, start: Path) -> RestackConfig:
@@ -53,16 +73,27 @@ class RestackConfig:
         )
 
     @cached_property
-    def migration_app(self) -> str:
-        return self.migration_apps[0]
+    def apps(self) -> tuple[MigrationApp, ...]:
+        if self.migration_apps:
+            return tuple(
+                MigrationApp.from_setting(setting) for setting in self.migration_apps
+            )
+        return self.discovered_apps
 
     @cached_property
-    def migrations_dir(self) -> str:
-        return f"{self.migration_app}/migrations"
-
-    @cached_property
-    def app_label(self) -> str:
-        return Path(self.migration_app).name
+    def discovered_apps(self) -> tuple[MigrationApp, ...]:
+        tracked = Git(self.repo_root).run(
+            "ls-files", "--", "*/migrations/0001_*.py", check=False
+        )
+        folders = {
+            Path(line).parent.parent
+            for line in tracked.splitlines()
+            if not EXCLUDED_DIRECTORIES & set(Path(line).parts)
+        }
+        return tuple(
+            MigrationApp(label=folder.name, path=folder.as_posix())
+            for folder in sorted(folders)
+        )
 
     @cached_property
     def renumber_commit_message(self) -> str:

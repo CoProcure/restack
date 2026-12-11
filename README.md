@@ -12,8 +12,10 @@ Action on every push to your main branch, or by hand from the command line.
   rebases and never creates merge commits.
 - **Migration renumbering.** If a rebased branch adds migrations numbered at or
   below the newest one on main, they are renumbered in one extra commit and the
-  first is pointed at main's newest migration. Migrations are read as text, so
-  Django is never imported.
+  first is pointed at main's newest migration. Every Django app is handled
+  separately, and a dependency from one app's migration on another app's renumbered
+  migration is updated to the new name. Migrations are read as text, so Django is
+  never imported.
 - **Collision sweep.** `restack collisions` renumbers every open pull request
   against main whose migrations collide.
 - **Merge queue re-queue.** If the merge queue dropped a pull request and restack
@@ -55,7 +57,7 @@ from, under `[tool.restack]`:
 ```toml
 [tool.restack]
 main_branch = "main"
-migration_apps = ["shop"]
+migration_apps = ["shop", "billing", { label = "accounts", path = "src/users" }]
 format_command = ["uv", "run", "ruff", "format"]
 requeue_merge_queue = true
 ```
@@ -63,7 +65,7 @@ requeue_merge_queue = true
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `main_branch` | `"main"` | Branch that stacked pull requests are rebased onto. |
-| `migration_apps` | required | The Django app whose `<app>/migrations/` folder is renumbered. Exactly one app is supported for now. |
+| `migration_apps` | auto-discovered | The Django apps whose `<path>/migrations/` folders are renumbered. An entry is the app's directory, whose name is used as the app label, or a table `{ label = "...", path = "..." }` for an app whose `AppConfig.label` differs from its directory name. When unset, every `<path>/migrations/` folder tracked in git that holds a `0001_*.py` is used, skipping folders under `.venv`, `node_modules` and `site-packages`. |
 | `format_command` | none | Command run on the Python files the renumber commit touches, with their absolute paths appended. It runs with the repository root as its working directory. With no command, nothing is formatted. |
 | `requeue_merge_queue` | `true` | Put a renumbered pull request back in the merge queue if the queue dropped it. |
 
@@ -139,7 +141,7 @@ Inputs:
 | Input | Default | Meaning |
 | --- | --- | --- |
 | `token` | required | Token the rebased branches are pushed with. |
-| `collisions` | `auto` | `auto` runs the collision sweep when the push changed the migrations folder of the configured app. `always` runs it on every push. `never` skips it. Manual runs sweep unless this is `never`. |
+| `collisions` | `auto` | `auto` runs the collision sweep when the push changed the migrations folder of any app. `always` runs it on every push. `never` skips it. Manual runs sweep unless this is `never`. |
 | `python-version` | `3.13` | Python version restack runs on. |
 
 If your `format_command` needs project dependencies (such as `uv run ruff format`),

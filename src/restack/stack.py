@@ -9,7 +9,7 @@ from pathlib import Path
 from restack.config import RestackConfig
 from restack.git import REMOTE, Git
 from restack.github import GitHub, MergeQueueEvent, PullRequest
-from restack.migrations import CollidingPullRequests, MigrationRenumber
+from restack.migrations import CollidingPullRequests, MigrationRenumbers
 
 logger = logging.getLogger("restack")
 
@@ -125,7 +125,7 @@ class Restack:
             self._abandon_conflicted_rebase(worktree, rebase.stderr)
             return None
 
-        self.renumbered = MigrationRenumber(
+        self.renumbered = MigrationRenumbers(
             worktree=worktree,
             base=self.new_base,
             git=self.git,
@@ -303,8 +303,9 @@ class StackRestacker:
             self.restack_collisions()
 
     def _migrations_changed(self, before: str, after: str) -> bool:
-        return not self.git.succeeds(
-            "diff", "--quiet", before, after, "--", self.config.migrations_dir
+        migrations_dirs = [app.migrations_dir for app in self.config.apps]
+        return bool(migrations_dirs) and not self.git.succeeds(
+            "diff", "--quiet", before, after, "--", *migrations_dirs
         )
 
     def restack_collisions(self) -> None:
