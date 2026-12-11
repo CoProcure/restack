@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from functools import cached_property
 from pathlib import Path
 
-from restack.config import RestackConfig
+from restack.config import MigrationApp, RestackConfig
 from restack.git import REMOTE, Git
 from restack.github import PullRequest
 
@@ -17,11 +17,12 @@ class MigrationRenumber:
     base: str
     git: Git
     config: RestackConfig
+    app: MigrationApp
 
     @cached_property
     def dependency_pattern(self) -> re.Pattern[str]:
         return re.compile(
-            rf"\(\s*[\"']{re.escape(self.config.app_label)}[\"']\s*,\s*[\"'](\d+_[^\"']+)[\"']\s*,?\s*\)"
+            rf"\(\s*[\"']{re.escape(self.app.label)}[\"']\s*,\s*[\"'](\d+_[^\"']+)[\"']\s*,?\s*\)"
         )
 
     @cached_property
@@ -30,7 +31,7 @@ class MigrationRenumber:
             "ls-tree",
             "--name-only",
             self.base,
-            f"{self.config.migrations_dir}/",
+            f"{self.app.migrations_dir}/",
             cwd=self.worktree,
         )
         return [
@@ -50,7 +51,7 @@ class MigrationRenumber:
             self.base,
             "HEAD",
             "--",
-            self.config.migrations_dir,
+            self.app.migrations_dir,
             cwd=self.worktree,
         )
         return [
@@ -81,9 +82,12 @@ class MigrationRenumber:
 
     @cached_property
     def needs_renumbering(self) -> bool:
-        return bool(self.added_names) and min(
-            self.number(name) for name in self.added_names
-        ) <= self.number(self.base_leaf)
+        return (
+            bool(self.base_names)
+            and bool(self.added_names)
+            and min(self.number(name) for name in self.added_names)
+            <= self.number(self.base_leaf)
+        )
 
     @cached_property
     def new_names(self) -> dict[str, str]:
@@ -93,27 +97,17 @@ class MigrationRenumber:
             for offset, name in enumerate(self.ordered_names)
         }
 
-    def apply(self, committer_env: dict[str, str]) -> bool:
+    def renumber(self) -> list[str]:
         if not self.needs_renumbering:
-            return False
+            return []
 
         self._rewrite_dependencies()
         self._rename_files()
         touched = self._replace_names_elsewhere()
         touched += [
-            f"{self.config.migrations_dir}/{new}.py" for new in self.new_names.values()
+            f"{self.app.migrations_dir}/{new}.py" for new in self.new_names.values()
         ]
-        self._format(touched)
-        self.git.run("add", "--all", cwd=self.worktree)
-        self.git.run(
-            "commit",
-            "--no-verify",
-            "-m",
-            self.config.renumber_commit_message,
-            cwd=self.worktree,
-            env=committer_env,
-        )
-        return True
+        return touched
 
     def is_migration(self, path: str) -> bool:
         return path.endswith(".py") and Path(path).stem.partition("_")[0].isdigit()
@@ -122,7 +116,7 @@ class MigrationRenumber:
         return int(name.partition("_")[0])
 
     def _path(self, name: str) -> Path:
-        return self.worktree / self.config.migrations_dir / f"{name}.py"
+        return self.worktree / self.app.migrations_dir / f"{name}.py"
 
     def _app_dependencies(self, name: str) -> list[str]:
         return self.dependency_pattern.findall(self._path(name).read_text())
@@ -148,15 +142,15 @@ class MigrationRenumber:
         for old in self.new_names:
             self.git.run(
                 "mv",
-                f"{self.config.migrations_dir}/{old}.py",
-                f"{self.config.migrations_dir}/{old}.py.renaming",
+                f"{self.app.migrations_dir}/{old}.py",
+                f"{self.app.migrations_dir}/{old}.py.renaming",
                 cwd=self.worktree,
             )
         for old, new in self.new_names.items():
             self.git.run(
                 "mv",
-                f"{self.config.migrations_dir}/{old}.py.renaming",
-                f"{self.config.migrations_dir}/{new}.py",
+                f"{self.app.migrations_dir}/{old}.py.renaming",
+                f"{self.app.migrations_dir}/{new}.py",
                 cwd=self.worktree,
             )
 
@@ -164,6 +158,11 @@ class MigrationRenumber:
         pattern = re.compile(
             rf"(?<!\w)(?:{'|'.join(re.escape(old) for old in self.new_names)})(?!\w)"
         )
+        other_migrations_dirs = [
+            f"{app.migrations_dir}/"
+            for app in self.config.apps
+            if app.migrations_dir != self.app.migrations_dir
+        ]
         touched = []
         for old in self.new_names:
             matches = self.git.run(
@@ -171,15 +170,57 @@ class MigrationRenumber:
             ).splitlines()
             for relative in matches:
                 if relative in touched or relative.startswith(
-                    f"{self.config.migrations_dir}/"
+                    f"{self.app.migrations_dir}/"
                 ):
                     continue
                 path = self.worktree / relative
-                path.write_text(
-                    pattern.sub(lambda m: self.new_names[m.group(0)], path.read_text())
-                )
+                if relative.startswith(tuple(other_migrations_dirs)):
+                    updated = self.dependency_pattern.sub(
+                        lambda m: m.group(0).replace(
+                            m.group(1), self.new_names.get(m.group(1), m.group(1))
+                        ),
+                        path.read_text(),
+                    )
+                else:
+                    updated = pattern.sub(
+                        lambda m: self.new_names[m.group(0)], path.read_text()
+                    )
+                path.write_text(updated)
                 touched.append(relative)
         return touched
+
+
+@dataclass
+class MigrationRenumbers:
+    worktree: Path
+    base: str
+    git: Git
+    config: RestackConfig
+
+    def apply(self, committer_env: dict[str, str]) -> bool:
+        touched = []
+        for app in self.config.apps:
+            touched += MigrationRenumber(
+                worktree=self.worktree,
+                base=self.base,
+                git=self.git,
+                config=self.config,
+                app=app,
+            ).renumber()
+        if not touched:
+            return False
+
+        self._format(list(dict.fromkeys(touched)))
+        self.git.run("add", "--all", cwd=self.worktree)
+        self.git.run(
+            "commit",
+            "--no-verify",
+            "-m",
+            self.config.renumber_commit_message,
+            cwd=self.worktree,
+            env=committer_env,
+        )
+        return True
 
     def _format(self, relative_paths: list[str]) -> None:
         if not self.config.format_command:
@@ -202,13 +243,17 @@ class CollidingPullRequests:
     pull_requests: list[PullRequest]
 
     @cached_property
-    def main_migrations(self) -> MigrationRenumber:
-        return MigrationRenumber(
-            worktree=self.git.repo,
-            base=f"{REMOTE}/{self.config.main_branch}",
-            git=self.git,
-            config=self.config,
-        )
+    def main_migrations(self) -> list[MigrationRenumber]:
+        return [
+            MigrationRenumber(
+                worktree=self.git.repo,
+                base=f"{REMOTE}/{self.config.main_branch}",
+                git=self.git,
+                config=self.config,
+                app=app,
+            )
+            for app in self.config.apps
+        ]
 
     @cached_property
     def pull_requests_with_collisions(self) -> list[PullRequest]:
@@ -222,18 +267,24 @@ class CollidingPullRequests:
         head = f"{REMOTE}/{pull_request.branch}"
         if not self.git.succeeds("rev-parse", "--verify", head):
             return False
+        return any(
+            self._collides_in_app(main, head)
+            for main in self.main_migrations
+            if main.base_names
+        )
+
+    def _collides_in_app(self, main: MigrationRenumber, head: str) -> bool:
         added = self.git.run(
             "diff",
             "--name-only",
             "--diff-filter=A",
-            self.git.run("merge-base", self.main_migrations.base, head),
+            self.git.run("merge-base", main.base, head),
             head,
             "--",
-            self.config.migrations_dir,
+            main.app.migrations_dir,
         ).splitlines()
-        base_number = self.main_migrations.number(self.main_migrations.base_leaf)
+        base_number = main.number(main.base_leaf)
         return any(
-            self.main_migrations.is_migration(path)
-            and self.main_migrations.number(Path(path).stem) <= base_number
+            main.is_migration(path) and main.number(Path(path).stem) <= base_number
             for path in added
         )

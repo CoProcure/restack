@@ -1,7 +1,11 @@
 from restack.config import ConfigError, RestackConfig
 from restack.git import Git
 from restack.github import GitHub, MergeQueueEvent, PullRequest
-from restack.migrations import CollidingPullRequests, MigrationRenumber
+from restack.migrations import (
+    CollidingPullRequests,
+    MigrationRenumber,
+    MigrationRenumbers,
+)
 from restack.stack import (
     DescendantBranches,
     MergeQueueRequeue,
@@ -18,6 +22,7 @@ __all__ = [
     "MergeQueueEvent",
     "MergeQueueRequeue",
     "MigrationRenumber",
+    "MigrationRenumbers",
     "PullRequest",
     "Restack",
     "RestackConfig",
