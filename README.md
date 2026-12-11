@@ -65,7 +65,7 @@ requeue_merge_queue = true
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `main_branch` | `"main"` | Branch that stacked pull requests are rebased onto. |
-| `migration_apps` | auto-discovered | The Django apps whose `<path>/migrations/` folders are renumbered. An entry is the app's directory, whose name is used as the app label, or a table `{ label = "...", path = "..." }` for an app whose `AppConfig.label` differs from its directory name. When unset, every `<path>/migrations/` folder tracked in git that holds a `0001_*.py` is used, skipping folders under `.venv`, `node_modules` and `site-packages`. |
+| `migration_apps` | discovered | Django apps whose `<path>/migrations/` folders are renumbered. Each entry is an app directory, whose name is the app label, or `{ label = "...", path = "..." }` when the label differs. When unset, every tracked `migrations/` folder holding a `0001_*.py` is used, except under `.venv`, `node_modules` and `site-packages`. |
 | `format_command` | none | Command run on the Python files the renumber commit touches, with their absolute paths appended. It runs with the repository root as its working directory. With no command, nothing is formatted. |
 | `requeue_merge_queue` | `true` | Put a renumbered pull request back in the merge queue if the queue dropped it. |
 

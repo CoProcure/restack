@@ -39,13 +39,9 @@ class MigrationApp:
 class RestackConfig:
     repo_root: Path
     main_branch: str = "main"
-    migration_apps: tuple[str | dict[str, str], ...] = ()
+    migration_apps: tuple[MigrationApp, ...] = ()
     format_command: tuple[str, ...] = ()
     requeue_merge_queue: bool = True
-
-    def __post_init__(self) -> None:
-        for setting in self.migration_apps:
-            MigrationApp.from_setting(setting)
 
     @classmethod
     def load(cls, start: Path) -> RestackConfig:
@@ -64,24 +60,20 @@ class RestackConfig:
         )
         if unknown:
             raise ConfigError(f"Unknown [tool.restack] keys: {', '.join(unknown)}")
-        return cls(
-            repo_root=repo_root,
-            **{
-                key: tuple(value) if isinstance(value, list) else value
-                for key, value in table.items()
-            },
+        settings = {
+            key: tuple(value) if isinstance(value, list) else value
+            for key, value in table.items()
+        }
+        settings["migration_apps"] = tuple(
+            MigrationApp.from_setting(setting)
+            for setting in settings.get("migration_apps", ())
         )
+        return cls(repo_root=repo_root, **settings)
 
     @cached_property
     def apps(self) -> tuple[MigrationApp, ...]:
         if self.migration_apps:
-            return tuple(
-                MigrationApp.from_setting(setting) for setting in self.migration_apps
-            )
-        return self.discovered_apps
-
-    @cached_property
-    def discovered_apps(self) -> tuple[MigrationApp, ...]:
+            return self.migration_apps
         tracked = Git(self.repo_root).run(
             "ls-files", "--", "*/migrations/0001_*.py", check=False
         )

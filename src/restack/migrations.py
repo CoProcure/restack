@@ -154,40 +154,43 @@ class MigrationRenumber:
                 cwd=self.worktree,
             )
 
+    @cached_property
+    def other_migrations_dirs(self) -> tuple[str, ...]:
+        return tuple(
+            f"{app.migrations_dir}/" for app in self.config.apps if app != self.app
+        )
+
     def _replace_names_elsewhere(self) -> list[str]:
-        pattern = re.compile(
+        name_pattern = re.compile(
             rf"(?<!\w)(?:{'|'.join(re.escape(old) for old in self.new_names)})(?!\w)"
         )
-        other_migrations_dirs = [
-            f"{app.migrations_dir}/"
-            for app in self.config.apps
-            if app.migrations_dir != self.app.migrations_dir
-        ]
+        matches = self.git.run(
+            "grep",
+            "-l",
+            "-I",
+            "-F",
+            *(argument for old in self.new_names for argument in ("-e", old)),
+            cwd=self.worktree,
+            check=False,
+        ).splitlines()
         touched = []
-        for old in self.new_names:
-            matches = self.git.run(
-                "grep", "-l", "-I", "-F", old, cwd=self.worktree, check=False
-            ).splitlines()
-            for relative in matches:
-                if relative in touched or relative.startswith(
-                    f"{self.app.migrations_dir}/"
-                ):
-                    continue
-                path = self.worktree / relative
-                if relative.startswith(tuple(other_migrations_dirs)):
-                    updated = self.dependency_pattern.sub(
-                        lambda m: m.group(0).replace(
-                            m.group(1), self.new_names.get(m.group(1), m.group(1))
-                        ),
-                        path.read_text(),
-                    )
-                else:
-                    updated = pattern.sub(
-                        lambda m: self.new_names[m.group(0)], path.read_text()
-                    )
+        for relative in matches:
+            if relative.startswith(f"{self.app.migrations_dir}/"):
+                continue
+            path = self.worktree / relative
+            text = path.read_text()
+            if relative.startswith(self.other_migrations_dirs):
+                updated = self.dependency_pattern.sub(self._renamed_dependency, text)
+            else:
+                updated = name_pattern.sub(lambda m: self.new_names[m.group(0)], text)
+            if updated != text:
                 path.write_text(updated)
                 touched.append(relative)
         return touched
+
+    def _renamed_dependency(self, match: re.Match[str]) -> str:
+        name = match.group(1)
+        return match.group(0).replace(name, self.new_names.get(name, name))
 
 
 @dataclass
@@ -197,16 +200,23 @@ class MigrationRenumbers:
     git: Git
     config: RestackConfig
 
-    def apply(self, committer_env: dict[str, str]) -> bool:
-        touched = []
-        for app in self.config.apps:
-            touched += MigrationRenumber(
+    @cached_property
+    def app_renumbers(self) -> list[MigrationRenumber]:
+        return [
+            MigrationRenumber(
                 worktree=self.worktree,
                 base=self.base,
                 git=self.git,
                 config=self.config,
                 app=app,
-            ).renumber()
+            )
+            for app in self.config.apps
+        ]
+
+    def apply(self, committer_env: dict[str, str]) -> bool:
+        touched = []
+        for app_renumber in self.app_renumbers:
+            touched += app_renumber.renumber()
         if not touched:
             return False
 
@@ -244,16 +254,13 @@ class CollidingPullRequests:
 
     @cached_property
     def main_migrations(self) -> list[MigrationRenumber]:
-        return [
-            MigrationRenumber(
-                worktree=self.git.repo,
-                base=f"{REMOTE}/{self.config.main_branch}",
-                git=self.git,
-                config=self.config,
-                app=app,
-            )
-            for app in self.config.apps
-        ]
+        renumbers = MigrationRenumbers(
+            worktree=self.git.repo,
+            base=f"{REMOTE}/{self.config.main_branch}",
+            git=self.git,
+            config=self.config,
+        )
+        return [main for main in renumbers.app_renumbers if main.base_names]
 
     @cached_property
     def pull_requests_with_collisions(self) -> list[PullRequest]:
@@ -267,11 +274,7 @@ class CollidingPullRequests:
         head = f"{REMOTE}/{pull_request.branch}"
         if not self.git.succeeds("rev-parse", "--verify", head):
             return False
-        return any(
-            self._collides_in_app(main, head)
-            for main in self.main_migrations
-            if main.base_names
-        )
+        return any(self._collides_in_app(main, head) for main in self.main_migrations)
 
     def _collides_in_app(self, main: MigrationRenumber, head: str) -> bool:
         added = self.git.run(

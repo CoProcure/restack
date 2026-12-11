@@ -112,7 +112,7 @@ class StackRepo:
 
     @property
     def config(self):
-        return restack.RestackConfig(repo_root=self.clone, migration_apps=())
+        return restack.RestackConfig(repo_root=self.clone)
 
     def git(self, *args, cwd=None):
         result = subprocess.run(
@@ -498,19 +498,19 @@ def test_restack_collisions_renumbers_only_pull_requests_with_colliding_migratio
     assert migration_repo.remote_head("bystander") == bystander_head
 
 
-def test_restack_branch_renumbers_every_app_and_points_cross_app_dependency_at_new_name(
+def test_restack_branch_renumbers_every_app_and_rewrites_only_dependencies_on_the_renamed_app(
     migration_repo,
 ):
     migration_repo.open_pr("feature")
     migration_repo.commit(
-        "shop/migrations/0003_shop_change.py",
+        "shop/migrations/0003_add_total.py",
         MIGRATION_TEMPLATE.format(dependency="0002_base"),
         "add shop migration",
     )
     migration_repo.commit(
         "billing/migrations/0003_billing_change.py",
         BILLING_MIGRATION_TEMPLATE.format(
-            billing_dependency="0002_base", shop_dependency="0003_shop_change"
+            billing_dependency="0002_base", shop_dependency="0003_add_total"
         ),
         "add billing migration",
     )
@@ -522,7 +522,7 @@ def test_restack_branch_renumbers_every_app_and_points_cross_app_dependency_at_n
         "landed shop migration",
     )
     migration_repo.commit(
-        "billing/migrations/0003_landed.py",
+        "billing/migrations/0003_add_total.py",
         BILLING_MIGRATION_TEMPLATE.format(
             billing_dependency="0002_base", shop_dependency="0002_base"
         ),
@@ -536,21 +536,21 @@ def test_restack_branch_renumbers_every_app_and_points_cross_app_dependency_at_n
         "0001_initial.py",
         "0002_base.py",
         "0003_landed.py",
-        "0004_shop_change.py",
+        "0004_add_total.py",
         "__init__.py",
     ]
     assert migration_repo.remote_files("feature", "billing/migrations") == [
         "0001_initial.py",
         "0002_base.py",
-        "0003_landed.py",
+        "0003_add_total.py",
         "0004_billing_change.py",
         "__init__.py",
     ]
     billing_change = migration_repo.remote_file(
         "feature", "billing/migrations/0004_billing_change.py"
     )
-    assert '("shop", "0004_shop_change")' in billing_change
-    assert '("billing", "0003_landed")' in billing_change
+    assert '("shop", "0004_add_total")' in billing_change
+    assert '("billing", "0003_add_total")' in billing_change
     assert (
         migration_repo.remote_subjects("feature").count(
             migration_repo.config.renumber_commit_message
